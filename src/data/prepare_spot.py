@@ -1,44 +1,25 @@
 import polars as pl
 
-def prepare_spot_index(parquet_path: str) -> pl.DataFrame:
+def prepare_spot_index(input_path: str) -> pl.DataFrame:
     """
-    Lazily loads 1-minute Spot Parquet data, standardizes the 'timestamp' column, 
-    and filters for active Indian trading hours (09:15 to 15:30 IST).
+    Cleans and standardizes the 1-minute Spot Index dataset using lazy evaluation 
+    to match the pipeline's exact joining requirements.
     """
-    lazy_spot = pl.scan_parquet(parquet_path)
+    # 1. Start the lazy computation graph
+    lazy_df = pl.scan_parquet(input_path)
     
-    # Handle timestamp whether stored as string or native Datetime
+    # 2. Standardize columns
     prepared_df = (
-        lazy_spot
-        .with_columns([
-            # If timestamp is already a Datetime, dt.truncate ensures 1m alignment.
-            # If stored as string/int, cast appropriately:
-            pl.col("timestamp")
-            .cast(pl.Datetime)
-            .dt.truncate("1m")
-            .alias("Datetime_1m")
-        ])
-        # Filter strictly for NSE active trading hours
-        .filter(
-            (pl.col("Datetime_1m").dt.time() >= pl.time(9, 15)) &
-            (pl.col("Datetime_1m").dt.time() <= pl.time(15, 30))
+        lazy_df
+        .with_columns(
+            pl.col("Datetime").cast(pl.Datetime("us")).alias("Datetime_1m")
         )
-        # Standardize column naming for the builder join
-        .select([
-            "Datetime_1m", 
-            pl.col("Close").alias("Spot_Close")
-        ])
+        # Rename the 'Close' column to 'Spot_Close' so builder.py can find it
+        .rename({"Close": "Spot_Close"})
+        .select(["Datetime_1m", "Spot_Close"]) # Keep only what builder.py needs to save RAM
         .sort("Datetime_1m")
+        .unique(subset=["Datetime_1m"], keep="last")
     )
     
-    return prepared_df.collect()
-
-if __name__ == "__main__":
-    spot_input_path = "data\\raw\\spot\\NIFTY50_Spot_1min_20240101_20260912.parquet"
-    spot_output_path = "data\\processed\\spot_1m.parquet"
-    
-    df_spot = prepare_spot_index(spot_input_path)
-    print(f"Processed Spot Data Shape: {df_spot.shape}")
-    print(df_spot.head())
-    
-    df_spot.write_parquet(spot_output_path)
+    # 3. Stream the execution to avoid RAM overload
+    return prepared_df.collect(streaming=True)

@@ -25,9 +25,9 @@ def run_pipeline():
     os.makedirs("data/models", exist_ok=True)
 
     # File Paths
-    raw_options = "data/raw/options/options_1s.parquet"
-    raw_futures = "data/raw/futures/futures_nanosec.parquet"
-    raw_spot = "data/raw/spot/nifty_spot_1m.parquet"
+    raw_options = "D:\\Market_Regime_Detection\\data\\raw\\options\\nifty_monthly_atm_1sec_2024_2026.parquet"
+    raw_futures = "D:\\Market_Regime_Detection\\data\\raw\\futures\\nifty_Futures_2024-2026.parquet"
+    raw_spot = "D:\\Market_Regime_Detection\\data\\raw\\spot\\NIFTY50_Spot_1min_20240101_20260912.parquet"
 
     proc_options = "data/processed/options_1m.parquet"
     proc_futures = "data/processed/futures_1m.parquet"

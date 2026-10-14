@@ -3,6 +3,20 @@ __pycache__/
 *.py[codz]
 *$py.class
 
+venv/
+__pycache__/
+.ipynb_checkpoints/
+
+data/raw/
+data/processed/
+
+*.parquet
+*.pkl
+*.joblib
+*.h5
+*.pt
+*.pth
+
 # C extensions
 *.so
 

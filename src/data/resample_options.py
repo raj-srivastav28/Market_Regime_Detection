@@ -1,31 +1,22 @@
 import polars as pl
-import polars.selectors as cs
 
-def resample_options(parquet_path: str) -> pl.DataFrame:
-    """
-    Downsamples 1-sec wide-format options to 1-minute closing quotes.
-    """
-    lazy_df = pl.scan_parquet(parquet_path)
+def resample_options(input_path: str) -> pl.DataFrame:
+    # 1. Start the lazy computation graph
+    lazy_df = pl.scan_parquet(input_path)
     
-    resampled_df = (
-        lazy_df
-        # Truncate to 1-minute grid
-        .with_columns([
-            pl.col("Datetime").cast(pl.Datetime("us")).dt.truncate("1m").alias("Datetime_1m")
-        ])
-        # Group by the 1-minute anchor
-        .group_by("Datetime_1m")
-        .agg([
-            pl.col("ATM_Strike").last().alias("ATM_Strike"),
-            # Dynamically grab all Call and Put columns and take the last quote of the minute
-            cs.contains("CE_").last(),
-            cs.contains("PE_").last()
-        ])
-        .sort("Datetime_1m")
+    # 2. Type-cast and explicitly tell Polars the data is already sorted
+    lazy_df = lazy_df.with_columns(
+        pl.col("Datetime").cast(pl.Datetime("us")).alias("Datetime_1m").set_sorted()
     )
     
-    return resampled_df.collect()
-
-if __name__ == "__main__":
-    df_options = resample_options("data\\raw\\options\\nifty_monthly_atm_1sec_2024_2026.parquet")
-    df_options.write_parquet("data\\processed\\options_1m.parquet")
+    # 3. Resample without forcing a full RAM sort
+    resampled_df = (
+        lazy_df
+        .group_by_dynamic("Datetime_1m", every="1m")
+        .agg(
+            pl.all().exclude("Datetime").last()
+        )
+    )
+    
+    # 4. Stream the execution
+    return resampled_df.collect(streaming=True)

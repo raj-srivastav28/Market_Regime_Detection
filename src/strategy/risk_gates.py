@@ -1,63 +1,77 @@
 import polars as pl
 
 class RegimeRiskManager:
-    def __init__(self, crash_prob_threshold: float = 0.65):
+    def __init__(self, lower_prob_bound: float = 0.45, upper_prob_bound: float = 0.95, persistence_mins: int = 3):
         """
-        Initializes the execution gates.
-        Args:
-            crash_prob_threshold: The probability limit of entering State 4 before 
-                                  triggering an emergency intraday kill-switch.
+        Initializes the execution gates with continuous decay and hysteresis.
         """
-        self.crash_threshold = crash_prob_threshold
+        self.lower_bound = lower_prob_bound
+        self.upper_bound = upper_prob_bound
+        self.persistence_mins = persistence_mins
 
     def apply_execution_weights(self, df: pl.DataFrame) -> pl.DataFrame:
-        """
-        Maps the 5 HMM regimes to capital allocation weights for different trading horizons.
-        Weight = 1.0 (Full Size), Weight = 0.5 (Half Size), Weight = 0.0 (Kill-Switch).
-        """
-        return df.with_columns([
-            
-            # 1. Intraday Multiplier (Focuses on flash-crash prevention)
-            pl.when(pl.col("Prob_Crash") >= self.crash_threshold).then(0.0)  # Emergency Kill-Switch
-            .when(pl.col("Regime") == 3).then(0.5)                           # High-Vol Chop: Cut size 50%
-            .when(pl.col("Regime") == 2).then(1.0)                           # Bear Trend: Full size (Shorts enabled)
-            .otherwise(1.0)
-            .alias("Intraday_Weight"),
+        
+        # Calculate continuous decay weight using Polars expressions
+        # Formula: 1.0 - (Prob - Lower) / (Upper - Lower). Clipped between 0.0 and 1.0.
+        decay_expression = (
+            1.0 - (pl.col("Prob_Crash") - self.lower_bound) / (self.upper_bound - self.lower_bound)
+        ).clip(lower_bound=0.0, upper_bound=1.0)
 
-            # 2. Swing Multiplier (2-3 Weeks, focuses on trend stability)
-            pl.when(pl.col("Regime") == 4).then(0.0)                         # Panic Crash: No overnight holds
-            .when(pl.col("Regime") == 3).then(0.0)                           # High-Vol Chop: No multi-day breakouts
-            .when(pl.col("Regime") == 0).then(0.5)                           # Low-Vol Sideways: Half-size mean reversion
-            .otherwise(1.0)                                                  # Bull/Bear Trends: Full allocation
-            .alias("Swing_Weight"),
+        return (
+            df.with_columns([
+                # Step A: Identify if we are in the Warning Zone
+                (pl.col("Prob_Crash") >= self.lower_bound).cast(pl.Int32).alias("Is_Warning_Zone")
+            ])
+            .with_columns([
+                # Step B: Persistence Check - Has it been in the warning zone for N consecutive minutes?
+                pl.col("Is_Warning_Zone").rolling_sum(
+                    window_size=self.persistence_mins, min_periods=1
+                ).alias("Danger_Persistence")
+            ])
+            .with_columns([
+                
+                # 1. Intraday Multiplier (Continuous Scale)
+                pl.when(pl.col("Danger_Persistence") == self.persistence_mins)
+                .then(decay_expression)                                          # Smooth decay to Kill Switch
+                .when(pl.col("Regime") == 3).then(0.5)                           # High-Vol Chop
+                .otherwise(1.0)
+                .alias("Intraday_Weight"),
 
-            # 3. Factor Multiplier (3-6 Months, focuses on macro regimes)
-            pl.when(pl.col("Regime") == 4).then(0.0)                         # Panic Crash: Move factor books to cash/bonds
-            .otherwise(1.0)                                                  # Otherwise maintain quarterly allocations
-            .alias("Factor_Weight"),
-            
-            # 4. Directional Bias Flag (1 = Long Only, -1 = Short Only, 0 = Bi-Directional)
-            pl.when(pl.col("Regime") == 1).then(1)                           # Bull Trend
-            .when(pl.col("Regime") == 2).then(-1)                            # Orderly Bear Trend
-            .when(pl.col("Regime") == 4).then(-1)                            # Panic Crash
-            .otherwise(0)                                                    # Chop / Sideways
-            .alias("Directional_Bias")
-        ])
+                # 2. Swing Multiplier 
+                pl.when(pl.col("Regime") == 4).then(0.0)                         
+                .when(pl.col("Regime") == 3).then(0.0)                           
+                .when(pl.col("Regime") == 0).then(0.5)                           
+                .otherwise(1.0)                                                  
+                .alias("Swing_Weight"),
+
+                # 3. Factor Multiplier 
+                pl.when(pl.col("Regime") == 4).then(0.0)                         
+                .otherwise(1.0)                                                  
+                .alias("Factor_Weight"),
+                
+                # 4. Directional Bias Flag 
+                pl.when(pl.col("Regime") == 1).then(1)                           
+                .when(pl.col("Regime") == 2).then(-1)                            
+                .when(pl.col("Danger_Persistence") == self.persistence_mins).then(-1) # Block Longs during Crash phase 
+                .otherwise(0)                                                    
+                .alias("Directional_Bias")
+            ])
+            .drop(["Is_Warning_Zone", "Danger_Persistence", "Prob_Crash_Raw"]) # Cleanup temp columns
+        )
 
 if __name__ == "__main__":
-    # Load the regime classifications from the HMM output
     input_path = "data/processed/strategy_inputs.parquet"
     output_path = "data/processed/execution_signals.parquet"
     
     try:
         df_regimes = pl.read_parquet(input_path)
     except FileNotFoundError:
-        print(f"Error: {input_path} not found. Run hmm_engine.py first.")
+        print(f"Error: {input_path} not found.")
         exit(1)
 
-    risk_manager = RegimeRiskManager(crash_prob_threshold=0.65)
+    risk_manager = RegimeRiskManager(lower_prob_bound=0.45, upper_prob_bound=0.95, persistence_mins=3)
     
-    print("Applying Regime-Aware Risk Gates...")
+    print("Applying Continuous Regime-Aware Risk Gates...")
     df_signals = risk_manager.apply_execution_weights(df_regimes)
     
     print("Risk mapping complete. Sample outputs:")
@@ -66,5 +80,4 @@ if __name__ == "__main__":
         "Intraday_Weight", "Swing_Weight", "Directional_Bias"
     ]).tail(10))
     
-    # Save the final execution matrix for the backtester
     df_signals.write_parquet(output_path)
